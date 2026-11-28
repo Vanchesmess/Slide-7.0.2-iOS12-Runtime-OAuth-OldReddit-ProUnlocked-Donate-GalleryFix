@@ -1,0 +1,347 @@
+diff --git a/framework/Extension/NSMutableURLRequest+reddift.swift b/framework/Extension/NSMutableURLRequest+reddift.swift
+index 402774a..72289ea 100644
+--- a/framework/Extension/NSMutableURLRequest+reddift.swift
++++ b/framework/Extension/NSMutableURLRequest+reddift.swift
+@@ -38,9 +38,13 @@ extension URLRequest {
+     }
+     
+     mutating func setRedditBasicAuthentication() throws {
+-        let basicAuthenticationChallenge = Config.sharedInstance.clientID + ":"
++        try setRedditBasicAuthentication(clientID: Config.sharedInstance.clientID)
++    }
++
++    mutating func setRedditBasicAuthentication(clientID: String) throws {
++        let basicAuthenticationChallenge = clientID + ":"
+         if let data = basicAuthenticationChallenge.data(using: .utf8) {
+-            let base64Str = data.base64EncodedString(options: .lineLength64Characters)
++            let base64Str = data.base64EncodedString()
+             setValue("Basic " + base64Str, forHTTPHeaderField: "Authorization")
+         } else {
+             throw ReddiftError.canNotCreateDataObjectForClientIDForBasicAuthentication as NSError
+diff --git a/framework/Model/Config.swift b/framework/Model/Config.swift
+index 49c36bb..730bde0 100644
+--- a/framework/Model/Config.swift
++++ b/framework/Model/Config.swift
+@@ -18,11 +18,16 @@ struct Config {
+ 	/// Bundle identifier, be updated by Info.plist later.
+     let bundleIdentifier: String
+ 	/// Developer's reddit user name
+-    let developerName: String
+-	/// OAuth redirect URL you register
+-    let redirectURI: String
+-	/// Application ID
+-    let clientID: String
++    private let defaultDeveloperName: String
++    private let defaultRedirectURI: String
++    private let defaultClientID: String
++
++    /// Runtime-overridable Reddit application settings.
++    var developerName: String { UserDefaults.standard.string(forKey: "reddift.oauth.developer_name") ?? defaultDeveloperName }
++    var redirectURI: String { UserDefaults.standard.string(forKey: "reddift.oauth.redirect_uri") ?? defaultRedirectURI }
++    var clientID: String { UserDefaults.standard.string(forKey: "reddift.oauth.client_id") ?? defaultClientID }
++    /// Client ID embedded in the original bundle, used to restore pre-patch tokens.
++    var legacyClientID: String { defaultClientID }
+     
+     /**
+     Singleton model.
+@@ -68,8 +73,8 @@ struct Config {
+ 			}
+ 		}
+         
+-        developerName = _developerName ?? ""
+-        redirectURI = _redirectURI ?? ""
+-        clientID = _clientID ?? ""
++        defaultDeveloperName = _developerName ?? ""
++        defaultRedirectURI = _redirectURI ?? ""
++        defaultClientID = _clientID ?? ""
+     }
+ }
+diff --git a/framework/OAuth/OAuth2Authorizer.swift b/framework/OAuth/OAuth2Authorizer.swift
+index d26dcfd..bdde6b5 100644
+--- a/framework/OAuth/OAuth2Authorizer.swift
++++ b/framework/OAuth/OAuth2Authorizer.swift
+@@ -21,6 +21,18 @@ import Foundation
+  */
+ public class OAuth2Authorizer {
+     public var state = ""
++    private var pendingClientID = ""
++    private var pendingRedirectURI = ""
++    private let stateDefaultsKey = "reddift.oauth.pending_state"
++    private let clientDefaultsKey = "reddift.oauth.pending_client_id"
++    private let redirectDefaultsKey = "reddift.oauth.pending_redirect_uri"
++
++    private init() {
++        self.state = UserDefaults.standard.string(forKey: stateDefaultsKey) ?? ""
++        self.pendingClientID = UserDefaults.standard.string(forKey: clientDefaultsKey) ?? ""
++        self.pendingRedirectURI = UserDefaults.standard.string(forKey: redirectDefaultsKey) ?? ""
++    }
++
+     /**
+      Singleton model.
+      */
+@@ -42,32 +54,41 @@ public class OAuth2Authorizer {
+      
+      - parameter scopes: Scope you want to get authorizing. You can check all scopes at https://www.reddit.com/dev/api/oauth.
+      */
+-    public func challengeWithScopes(_ scopes: [String]) throws {
+-        let commaSeparatedScopeString = scopes.joined(separator: ",")
+-        
++    public func authorizationURLWithScopes(_ scopes: [String]) throws -> URL {
+         let length = 64
+-        let mutableData = NSMutableData(length: Int(length))
+-        if let data = mutableData {
+-            let a = OpaquePointer(data.mutableBytes)
+-            let ptr = UnsafeMutablePointer<UInt8>(a)
+-            _ = SecRandomCopyBytes(kSecRandomDefault, length, ptr)
+-            self.state = data.base64EncodedString(options: .endLineWithLineFeed)
+-            guard let authorizationURL = URL(string: "https://www.reddit.com/api/v1/authorize.compact?client_id=" + Config.sharedInstance.clientID + "&response_type=code&state=" + self.state + "&redirect_uri=" + Config.sharedInstance.redirectURI + "&duration=permanent&scope=" + commaSeparatedScopeString)
+-                else { throw ReddiftError.canNotCreateURLRequestForOAuth2Page as NSError }
+-            #if os(iOS)
+-                if #available (iOS 10.0, *) {
+-                    UIApplication.shared.open(authorizationURL, options: [:], completionHandler: nil)
+-                } else {
+-                    UIApplication.shared.openURL(authorizationURL)
+-                }
+-#elseif os(macOS)
+-                NSWorkspace.shared.open(authorizationURL)
+-#endif
+-        } else {
+-            throw ReddiftError.canNotAllocateDataToCreateURLForOAuth2 as NSError
+-        }
++        let mutableData = NSMutableData(length: length)
++        guard let data = mutableData else { throw ReddiftError.canNotAllocateDataToCreateURLForOAuth2 as NSError }
++        let pointer = UnsafeMutablePointer<UInt8>(OpaquePointer(data.mutableBytes))
++        guard SecRandomCopyBytes(kSecRandomDefault, length, pointer) == errSecSuccess else { throw ReddiftError.canNotAllocateDataToCreateURLForOAuth2 as NSError }
++        self.state = data.base64EncodedString()
++        self.pendingClientID = Config.sharedInstance.clientID
++        self.pendingRedirectURI = Config.sharedInstance.redirectURI
++        UserDefaults.standard.set(self.state, forKey: stateDefaultsKey)
++        UserDefaults.standard.set(self.pendingClientID, forKey: clientDefaultsKey)
++        UserDefaults.standard.set(self.pendingRedirectURI, forKey: redirectDefaultsKey)
++        var components = URLComponents(string: "https://old.reddit.com/api/v1/authorize")!
++        components.queryItems = [
++            URLQueryItem(name: "client_id", value: Config.sharedInstance.clientID),
++            URLQueryItem(name: "response_type", value: "code"),
++            URLQueryItem(name: "state", value: self.state),
++            URLQueryItem(name: "redirect_uri", value: Config.sharedInstance.redirectURI),
++            URLQueryItem(name: "duration", value: "permanent"),
++            URLQueryItem(name: "scope", value: scopes.joined(separator: ","))
++        ]
++        guard let authorizationURL = components.url else { throw ReddiftError.canNotCreateURLRequestForOAuth2Page as NSError }
++        return authorizationURL
+     }
+-    
++
++    public func challengeWithScopes(_ scopes: [String]) throws {
++        let authorizationURL = try authorizationURLWithScopes(scopes)
++        #if os(iOS)
++        if #available(iOS 10.0, *) { UIApplication.shared.open(authorizationURL, options: [:], completionHandler: nil) }
++        else { UIApplication.shared.openURL(authorizationURL) }
++        #elseif os(macOS)
++        NSWorkspace.shared.open(authorizationURL)
++        #endif
++    }
++
+     /**
+      Handle URL object which is returned by OAuth2 page at reddit.com
+      
+@@ -76,26 +97,45 @@ public class OAuth2Authorizer {
+      - returns: Returns if the URL object is parsed correctly.
+      */
+     public func receiveRedirect(_ url: URL, completion: @escaping (Result<OAuth2Token>) -> Void) -> Bool {
+-        var parameters: [String: String] = [:]
+-        self.state = ""
+-        if url.scheme == Config.sharedInstance.redirectURIScheme {
+-            if let temp = URLComponents(url: url, resolvingAgainstBaseURL: true)?.dictionary {
+-                parameters = temp
+-            }
++        let expectedState = self.state
++        guard !expectedState.isEmpty,
++              let callback = URLComponents(url: url, resolvingAgainstBaseURL: false),
++              callback.scheme == URLComponents(string: pendingRedirectURI)?.scheme,
++              let redirect = URLComponents(string: pendingRedirectURI),
++              callback.host == redirect.host,
++              callback.path == redirect.path,
++              let items = callback.queryItems else { return false }
++        let values = Dictionary(items.compactMap { item in item.value.map { (item.name, $0) } }, uniquingKeysWith: { first, _ in first })
++        guard let returnedState = values["state"], returnedState == expectedState else { return false }
++        if let oauthError = values["error"] {
++            self.state = ""
++            pendingClientID = ""
++            pendingRedirectURI = ""
++            UserDefaults.standard.removeObject(forKey: stateDefaultsKey)
++            UserDefaults.standard.removeObject(forKey: clientDefaultsKey)
++            UserDefaults.standard.removeObject(forKey: redirectDefaultsKey)
++            print("Reddit OAuth error: \(oauthError)")
++            return false
+         }
+-        if let code = parameters["code"], let _ = parameters["state"] {
+-            if !code.isEmpty {
+-                do {
+-                    try OAuth2Token.getOAuth2Token(code, completion: completion)
+-                    return true
+-                } catch {
+-                    print(error)
+-                    return false
+-                }
+-            }
++        guard let code = values["code"], !code.isEmpty else { return false }
++        // Consume state before starting the asynchronous exchange to prevent duplicate callbacks.
++        self.state = ""
++        let clientIDForExchange = pendingClientID
++        let redirectURIForExchange = pendingRedirectURI
++        pendingClientID = ""
++        pendingRedirectURI = ""
++        UserDefaults.standard.removeObject(forKey: stateDefaultsKey)
++        UserDefaults.standard.removeObject(forKey: clientDefaultsKey)
++        UserDefaults.standard.removeObject(forKey: redirectDefaultsKey)
++        do {
++            try OAuth2Token.getOAuth2Token(code, clientID: clientIDForExchange, redirectURI: redirectURIForExchange, completion: completion)
++            return true
++        } catch {
++            print(error)
++            return false
+         }
+-        return false
+     }
++
+ }
+ extension URL {
+     func getKeyVals() -> Dictionary<String, String>? {
+diff --git a/framework/OAuth/OAuth2Token.swift b/framework/OAuth/OAuth2Token.swift
+index 48e6291..dd379af 100644
+--- a/framework/OAuth/OAuth2Token.swift
++++ b/framework/OAuth/OAuth2Token.swift
+@@ -20,6 +20,7 @@ public struct OAuth2Token: Token {
+     public let refreshToken: String
+     public let name: String
+     public let expiresDate: TimeInterval
++    public let clientID: String
+     
+     /**
+     Initialize vacant OAuth2AppOnlyToken with JSON.
+@@ -32,6 +33,7 @@ public struct OAuth2Token: Token {
+         self.scope = ""
+         self.refreshToken = ""
+         self.expiresDate = Date.timeIntervalSinceReferenceDate + 0
++        self.clientID = Config.sharedInstance.clientID
+     }
+     
+     /**
+@@ -48,6 +50,7 @@ public struct OAuth2Token: Token {
+         self.expiresDate = json["expires_date"] as? TimeInterval ?? Date.timeIntervalSinceReferenceDate + Double(expiresIn)
+         self.scope = json["scope"] as? String ?? ""
+         self.refreshToken = json["refresh_token"] as? String ?? ""
++        self.clientID = json["client_id"] as? String ?? Config.sharedInstance.legacyClientID
+     }
+     
+     /**
+@@ -75,13 +78,14 @@ public struct OAuth2Token: Token {
+     - parameter code: The code which is obtained from OAuth2 redict URL at reddit.com.
+     - returns: URLRequest object to request your access token.
+     */
+-    static func requestForOAuth(_ code: String) -> URLRequest? {
++    static func requestForOAuth(_ code: String, clientID: String, redirectURI: String) -> URLRequest? {
+         guard let URL = URL(string: OAuth2Token.baseURL + "/access_token") else { return nil }
+         var request = URLRequest(url: URL)
+         do {
+-            try request.setRedditBasicAuthentication()
+-            let param = "grant_type=authorization_code&code=" + code + "&redirect_uri=" + Config.sharedInstance.redirectURI
+-            let data = param.data(using: .utf8)
++            try request.setRedditBasicAuthentication(clientID: clientID)
++            var components = URLComponents()
++            components.queryItems = [URLQueryItem(name: "grant_type", value: "authorization_code"), URLQueryItem(name: "code", value: code), URLQueryItem(name: "redirect_uri", value: redirectURI)]
++            let data = components.percentEncodedQuery?.data(using: .utf8)
+             request.httpBody = data
+             request.httpMethod = "POST"
+             return request
+@@ -100,9 +104,10 @@ public struct OAuth2Token: Token {
+         guard let URL = URL(string: OAuth2Token.baseURL + "/access_token") else { return nil }
+         var request = URLRequest(url: URL)
+         do {
+-            try request.setRedditBasicAuthentication()
+-            let param = "grant_type=refresh_token&refresh_token=" + refreshToken
+-            let data = param.data(using: .utf8)
++            try request.setRedditBasicAuthentication(clientID: clientID)
++            var components = URLComponents()
++            components.queryItems = [URLQueryItem(name: "grant_type", value: "refresh_token"), URLQueryItem(name: "refresh_token", value: refreshToken)]
++            let data = components.percentEncodedQuery?.data(using: .utf8)
+             request.httpBody = data
+             request.httpMethod = "POST"
+             return request
+@@ -121,9 +126,10 @@ public struct OAuth2Token: Token {
+         guard let URL = URL(string: OAuth2Token.baseURL + "/revoke_token") else { return nil }
+         var request = URLRequest(url: URL)
+         do {
+-            try request.setRedditBasicAuthentication()
+-            let param = "token=" + accessToken + "&token_type_hint=access_token"
+-            let data = param.data(using: .utf8)
++            try request.setRedditBasicAuthentication(clientID: clientID)
++            var components = URLComponents()
++            components.queryItems = [URLQueryItem(name: "token", value: accessToken), URLQueryItem(name: "token_type_hint", value: "access_token")]
++            let data = components.percentEncodedQuery?.data(using: .utf8)
+             request.httpBody = data
+             request.httpMethod = "POST"
+             return request
+@@ -159,6 +165,7 @@ public struct OAuth2Token: Token {
+                 var newJSON = json
+                 newJSON["name"] = self.name as AnyObject
+                 newJSON["refresh_token"] = self.refreshToken as AnyObject
++                newJSON["client_id"] = self.clientID as AnyObject
+                 completion(OAuth2Token.tokenWithJSON(newJSON))
+             case .failure(let error):
+                 completion(Result(error: error))
+@@ -197,14 +204,19 @@ public struct OAuth2Token: Token {
+     - returns: Data task which requests search to reddit.com.
+     */
+     @discardableResult
+-    public static func getOAuth2Token(_ code: String, completion: @escaping (Result<OAuth2Token>) -> Void) throws -> URLSessionDataTask {
++    public static func getOAuth2Token(_ code: String, clientID: String, redirectURI: String, completion: @escaping (Result<OAuth2Token>) -> Void) throws -> URLSessionDataTask {
+         let session = URLSession(configuration: URLSessionConfiguration.default)
+-        guard let request = requestForOAuth(code)
++        guard let request = requestForOAuth(code, clientID: clientID, redirectURI: redirectURI)
+             else { throw ReddiftError.canNotCreateURLRequest as NSError }
+         let task = session.dataTask(with: request, completionHandler: { (data: Data?, response: URLResponse?, error: Error?) -> Void in
+             let result = Result(from: Response(data: data, urlResponse: response), optional: error as NSError?)
+                 .flatMap(response2Data)
+                 .flatMap(data2Json)
++                .flatMap({ (json: JSONAny) -> Result<JSONAny> in
++                    guard var dictionary = json as? JSONDictionary else { return Result(error: ReddiftError.tokenJsonObjectIsNotDictionary as NSError) }
++                    dictionary["client_id"] = clientID as AnyObject
++                    return Result(value: dictionary as JSONAny)
++                })
+                 .flatMap(OAuth2Token.tokenWithJSON)
+             switch result {
+             case .success(let token):
+@@ -245,7 +257,7 @@ public struct OAuth2Token: Token {
+                 })
+             switch result {
+             case .success(let profile):
+-                let json = ["name": profile.name, "access_token": self.accessToken, "token_type": self.tokenType, "expires_in": self.expiresIn, "expires_date": self.expiresDate, "scope": self.scope, "refresh_token": self.refreshToken] as [String: Any]
++                let json = ["name": profile.name, "access_token": self.accessToken, "token_type": self.tokenType, "expires_in": self.expiresIn, "expires_date": self.expiresDate, "scope": self.scope, "refresh_token": self.refreshToken, "client_id": self.clientID] as [String: Any]
+                 completion(OAuth2Token.tokenWithJSON(json))
+             case .failure(let error):
+                 completion(Result(error: error))
+diff --git a/framework/OAuth/Token.swift b/framework/OAuth/Token.swift
+index d907029..173cc96 100644
+--- a/framework/OAuth/Token.swift
++++ b/framework/OAuth/Token.swift
+@@ -41,7 +41,7 @@ extension Token {
+     - returns: Dictinary object containing JSON data.
+     */
+     public var JSONObject: JSONDictionary {
+-        let dict: JSONDictionary = [
++        var dict: JSONDictionary = [
+             "name": self.name as AnyObject,
+             "access_token": self.accessToken as AnyObject,
+             "token_type": self.tokenType as AnyObject,
+@@ -50,6 +50,9 @@ extension Token {
+             "scope": self.scope as AnyObject,
+             "refresh_token": self.refreshToken as AnyObject
+         ]
++        if let oauthToken = self as? OAuth2Token {
++            dict["client_id"] = oauthToken.clientID as AnyObject
++        }
+         return dict
+     }
+ }

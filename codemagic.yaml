@@ -1,0 +1,94 @@
+workflows:
+  build-slide-ios12:
+    name: Build Slide 7.0.2 for iOS 12 (Runtime OAuth)
+    max_build_duration: 60
+    instance_type: mac_mini_m2
+    triggering:
+      events:
+        - push
+      branch_patterns:
+        - pattern: main
+          include: true
+        - pattern: develop
+          include: true
+      cancel_previous_builds: true
+    environment:
+      xcode: 16
+      cocoapods: default
+      vars:
+        COCOAPODS_DISABLE_STATS: "true"
+    scripts:
+      - name: Prepare project for iOS 12 and retain Open in Slide
+        script: |
+          set -euo pipefail
+          gem install xcodeproj --no-document
+          ruby scripts/prepare_ios12.rb
+
+      - name: Apply source compatibility fixes
+        script: |
+          set -euo pipefail
+          ruby scripts/patch_ios12_sources.rb
+          git diff --stat || true
+
+      - name: Install CocoaPods and apply Reddift Runtime OAuth patch
+        script: |
+          set -euo pipefail
+          test -f patches/reddift-oauth.patch
+          grep -q "reddift.oauth.client_id" Podfile
+          pod install --repo-update 2>&1 | tee pods.log
+          grep -q "reddift.oauth.client_id" "Pods/reddift/framework/Model/Config.swift"
+
+      - name: Build unsigned iOS app
+        script: |
+          set -euo pipefail
+          xcodebuild clean build \
+            -workspace 'Slide for Reddit.xcworkspace' \
+            -scheme 'Slide for Reddit' \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            ARCHS=arm64 ONLY_ACTIVE_ARCH=NO \
+            IPHONEOS_DEPLOYMENT_TARGET=12.0 \
+            ENABLE_USER_SCRIPT_SANDBOXING=NO \
+            CODE_SIGN_IDENTITY='' CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO \
+            2>&1 | tee build.log
+
+      - name: Package unsigned IPA and jailbreak IPA
+        script: |
+          set -euo pipefail
+          APP_SRC='build/Build/Products/Release-iphoneos/Slide for Reddit.app'
+          test -d "$APP_SRC" || { echo 'Built app not found'; exit 1; }
+          test -d "$APP_SRC/PlugIns/Open in Slide.appex" || { echo 'Open in Slide extension was not embedded'; exit 1; }
+
+          rm -rf Payload Slide_iOS12.ipa Slide_iOS12_unsigned.ipa
+          mkdir -p Payload
+          cp -R "$APP_SRC" 'Payload/Slide for Reddit.app'
+
+          set_minimum_os() {
+            local plist="$1"
+            if /usr/libexec/PlistBuddy -c 'Print :MinimumOSVersion' "$plist" >/dev/null 2>&1; then
+              /usr/libexec/PlistBuddy -c 'Set :MinimumOSVersion 12.0' "$plist"
+            else
+              /usr/libexec/PlistBuddy -c 'Add :MinimumOSVersion string 12.0' "$plist"
+            fi
+          }
+          set_minimum_os 'Payload/Slide for Reddit.app/Info.plist'
+          set_minimum_os 'Payload/Slide for Reddit.app/PlugIns/Open in Slide.appex/Info.plist'
+
+          # Keep a genuinely unsigned package before applying jailbreak-oriented ad-hoc signatures.
+          zip -qry Slide_iOS12_unsigned.ipa Payload
+
+          command -v ldid >/dev/null 2>&1 || brew install ldid
+          find 'Payload/Slide for Reddit.app' -type f -print0 | while IFS= read -r -d '' file; do
+            if file -b "$file" | grep -q 'Mach-O'; then
+              echo "Signing Mach-O: $file"
+              ldid -S "$file"
+            fi
+          done
+          zip -qry Slide_iOS12.ipa Payload
+          ls -lh Slide_iOS12*.ipa
+    artifacts:
+      - Slide_iOS12.ipa
+      - Slide_iOS12_unsigned.ipa
+      - build.log
+      - pods.log
